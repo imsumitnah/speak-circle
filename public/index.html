@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Speak Circle</title>
+<style>
+body{font:17px/1.5 system-ui,sans-serif;max-width:32rem;margin:auto;padding:1rem;background:#eef6f4;color:#10332f}
+h1{font-size:2.2rem;margin:.5rem 0}
+input,button{font:inherit;padding:.7rem;border-radius:.5rem;border:2px solid #10332f;width:100%;box-sizing:border-box;margin:.3rem 0}
+button{background:#ffd447;color:#10332f;cursor:pointer;font-weight:600}
+#people{display:flex;flex-wrap:wrap;gap:.7rem;padding:0;list-style:none}
+#people li{width:6rem;height:6rem;border-radius:50%;background:#10332f;color:#fff;display:grid;place-items:center;text-align:center;overflow:hidden}
+[hidden]{display:none!important}
+</style>
+<h1>Speak Circle</h1>
+<p id="msg" role="status">Practise English by talking with people.</p>
+<section id="lobby">
+  <button id="sub" hidden>Subscribe to talk</button>
+  <input id="name" placeholder="Your name" maxlength="30">
+  <input id="room" placeholder="New room name" maxlength="40">
+  <button id="create">Create or join room</button>
+  <h2>Live rooms</h2><div id="rooms"></div>
+</section>
+<section id="call" hidden>
+  <h2 id="title"></h2><ul id="people"></ul>
+  <button id="mute">Mute</button><button id="leave">Leave room</button>
+</section>
+<script src="/socket.io/socket.io.js"></script>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const socket = io(), peers = {};
+let mic;
+const say = t => $('msg').textContent = t;
+const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {})}).then(r => r.json());
+
+fetch('/api/config').then(r => r.json()).then(c => {
+  $('sub').hidden = c.demo;
+  $('sub').onclick = async () => {
+    const s = await post('/api/subscribe');
+    if (s.error) return say(s.error);
+    new Razorpay({key:c.key, subscription_id:s.id, name:'Speak Circle', handler: async r => {
+      const v = await post('/api/verify', r);
+      if (v.error) return say(v.error);
+      localStorage.setItem('token', v.token); say('Subscribed. You can join a room.');
+    }}).open();
+  };
+});
+
+socket.on('rooms', list => {
+  $('rooms').replaceChildren(...list.map(r => {
+    const b = document.createElement('button');
+    b.textContent = `${r.name} (${r.count}/6)`;
+    b.onclick = () => join(r.name);
+    return b;
+  }));
+  if (!list.length) $('rooms').textContent = 'No rooms yet. Create the first one.';
+});
+
+function addPeer(id, name) {
+  const pc = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+  const li = document.createElement('li'), audio = new Audio();
+  li.textContent = name; audio.autoplay = true; $('people').append(li);
+  mic.getTracks().forEach(t => pc.addTrack(t, mic));
+  pc.ontrack = e => { audio.srcObject = e.streams[0]; audio.play().catch(() => say('Tap the screen to hear others.')); };
+  pc.onicecandidate = e => e.candidate && socket.emit('signal', {to:id, data:{candidate:e.candidate}});
+  return peers[id] = {pc, li, audio, queue:[]};
+}
+document.addEventListener('click', () => Object.values(peers).forEach(p => p.audio.play().catch(() => {})));
+
+async function join(room) {
+  const name = $('name').value.trim();
+  if (!name) return say('Enter your name first.');
+  try { mic = mic || await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch { return say('Allow microphone access to talk.'); }
+  socket.emit('join', {room, name, token:localStorage.getItem('token')}, async res => {
+    if (res.error) return say(res.error);
+    $('lobby').hidden = true; $('call').hidden = false;
+    $('title').textContent = room; say('You are live.');
+    for (const p of res.peers) {
+      const {pc} = addPeer(p.id, p.name);
+      await pc.setLocalDescription(await pc.createOffer());
+      socket.emit('signal', {to:p.id, data:{sdp:pc.localDescription}});
+    }
+  });
+}
+
+socket.on('joined', p => addPeer(p.id, p.name));
+socket.on('signal', async ({from, data}) => {
+  const p = peers[from];
+  if (!p) return;
+  if (data.candidate) return p.pc.remoteDescription ? p.pc.addIceCandidate(data.candidate) : p.queue.push(data.candidate);
+  await p.pc.setRemoteDescription(data.sdp);
+  for (const c of p.queue.splice(0)) await p.pc.addIceCandidate(c);
+  if (data.sdp.type === 'offer') {
+    await p.pc.setLocalDescription(await p.pc.createAnswer());
+    socket.emit('signal', {to:from, data:{sdp:p.pc.localDescription}});
+  }
+});
+socket.on('left', id => { peers[id]?.pc.close(); peers[id]?.li.remove(); delete peers[id]; });
+socket.on('disconnect', () => location.reload());
+
+$('create').onclick = () => join($('room').value.trim());
+$('leave').onclick = () => location.reload();
+$('mute').onclick = () => {
+  const t = mic.getAudioTracks()[0]; t.enabled = !t.enabled;
+  $('mute').textContent = t.enabled ? 'Mute' : 'Unmute';
+};
+</script>
+</html>
